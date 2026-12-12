@@ -126,10 +126,12 @@ exit 2 before a request is sent.
 caremark reads the site one request at a time, a second apart. A session
 that has expired is exit 3 naming the sign-in that renews it.
 
-A command that reads the site names its profile: `--profile <NAME>` (or
-`CAREMARK_PROFILE`). Without one it is exit 2. A profile must be
-configured (`caremark profiles add <NAME>`); there is no default, and a
-lone profile is never picked. `info`, `config`, `profiles`, `auth reset`,
+A command that reads the site or uses its sign-in names its profile:
+`--profile <NAME>`, before or after the command. Without one it is exit 2,
+listing the configured ones, before the keychain is read or a request made. A
+profile must be configured (`caremark profiles add <NAME>`). There is no
+default, no environment variable names one, and a lone profile is never
+picked. `info`, `config`, `profiles`, `auth reset`,
 `self-update` and `completions` need no sign-in and take no `--profile`.
 
 Every command takes `--json` and prints one schema-tagged document.
@@ -142,15 +144,23 @@ Every command takes `--json` and prints one schema-tagged document.
 | `records export` | `records-stream/v1` (`--ndjson`), or `records-export/v1` (`-o`) |
 | `api` | the site's own JSON answer |
 | `auth login` / `status` / `logout` / `reset` | `auth-login/v1` / `auth-status/v1` / `auth-logout/v1` / `auth-reset/v1` |
-| `profiles list` / `add` / `remove` | `profile-list/v1` / `profile-add/v1` / `profile-remove/v1` |
+| `profiles list` | `profile-list/v1` |
+| `profiles add` / `rename` / `remove` | `profile-change/v1` |
+| `profiles leftovers` / `--remove` | `profile-leftovers/v1` / `profile-leftover-removed/v1` |
 | `config path` / `show` | `config-path/v1` / `config/v1` |
 | `info` | `cli-info/v1`: profile `health-records/v1`; capabilities `profiles`, `patients`, `rx`, `costs`, `records`, `api`, `login-profiles`, `patient-labels`; `auth.required` true |
 
-Exit codes: 0 ok, 2 usage, 3 sign-in not finished or session refused, 4
-not found, 5 the member site's answer could not decide (an export's stream
-that ended incomplete exits 3 or 5, as its trailer's error), 6 a destructive
-command (`auth reset`, `profiles remove`) without a terminal to ask on and
-without `--force`.
+| Exit code | When |
+| --- | --- |
+| 0 | ok |
+| 1 | other errors. From the keychain: the vault's key is lost (`caremark auth reset`), the stored session does not read (`caremark auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 2 | usage |
+| 3 | the sign-in was not finished, or the site refused the session: sign in again. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 4 | not found |
+| 5 | the member site's answer could not decide; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another caremark held the session lock for too long. After that last one `auth logout` has deleted the session: run it again to finish |
+| 6 | a destructive command (`auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
+
+An export's stream that ended incomplete exits 3 or 5, as its trailer's error.
 
 ## Profiles and the member-site session
 
@@ -161,14 +171,16 @@ config.
 ```sh
 caremark profiles add me                       # once per account
 caremark profiles list
+caremark profiles rename me adult1             # the sign-in, labels and browser profile stay
+caremark profiles leftovers                    # what no profile in this config has
 caremark auth login --browser --profile me     # a Chrome window on caremark.com; sign in there
 caremark auth login --browser --wait 60 --profile me   # wait up to an hour for the sign-in
 caremark auth login --browser --fresh-profile --profile me   # a scratch browser profile, removed afterwards
 pbpaste | caremark auth login --stdin --user-agent "<the browser's>" --profile me   # a Cookie header from DevTools
 caremark auth status --profile me              # stored or not, and when; sends no request
 caremark auth logout --profile me              # removes the session, then the browser profile
-caremark profiles remove me                    # the session, the browser profile, then the profile
-caremark auth reset                                # every profile's session and the vault's key
+caremark profiles remove me                    # the browser profile, the session, then the profile
+caremark auth reset                            # every session and the vault's key, for every --config
 ```
 
 You type the sign-in in the Chrome window: caremark never fills or drives
@@ -181,15 +193,55 @@ profile, `auth login` refuses before Chrome opens unless `--overwrite`.
 
 | What | Where | Removed by |
 | --- | --- | --- |
-| The session: the `Cookie` header, the browser's user agent and when it was captured, as one JSON entry `<profile>/session` | caremark's vault: one encrypted, owner-only (`0600`) file per entry under `~/.config/caremark/vault/`, sealed with one key, the keychain item `vault-key` in service `piekstra.caremark` | `caremark auth logout --profile <NAME>`, first; `caremark auth reset` removes every entry and the key |
+| The session: the `Cookie` header, the browser's user agent and when it was captured, as one JSON entry `<storage name>/session` | caremark's vault: one encrypted, owner-only (`0600`) file per entry under `~/.config/caremark/vault/`, sealed with one key, the keychain item `vault-key` in service `piekstra.caremark` | `caremark auth logout --profile <NAME>`, first; `caremark profiles remove <NAME>`; `caremark auth reset` removes every entry and the key |
 | The people `patients list` has read, per profile: each person's `Patient.id`, member role, whether they sign in, and the household's label (`patients label`); no name the site gives | caremark's config (`caremark config path`), owner-only (`0600`) | `caremark profiles remove <NAME>`, with the profile's settings |
-| The Chrome profile `--browser` signs in through, one per profile, kept so the site remembers this device: the site's cookies (encrypted by Chrome), its site storage and the window's history | `~/Library/Application Support/piekstra.caremark/browser-profile-<profile>`, owner-only (`0700`); under `$XDG_DATA_HOME` on Linux | `caremark auth logout --profile <NAME>`, after the session |
+| The Chrome profile `--browser` signs in through, one per profile, kept so the site remembers this device: the site's cookies (encrypted by Chrome), its site storage and the window's history | `~/Library/Application Support/piekstra.caremark/browser-profile-<storage name>`, owner-only (`0700`); under `$XDG_DATA_HOME` on Linux | `caremark auth logout --profile <NAME>`, after the session; `caremark profiles remove <NAME>`, before it |
 
 The session never goes on a command line or into a log, and on disk only
 encrypted. One keychain item for every profile means a new build of
 caremark asks the keychain once, and a run with nothing stored reads no
-item at all (cli-common DESIGN.md §2.5). `auth reset` is for a lost or
-damaged key: it asks first, and without a terminal needs `--force`.
+item, except `auth login`, which reads the key when an earlier sign-in left one
+(cli-common DESIGN.md §2.5). It does so before the window opens, so a keychain
+that refuses stops it before you sign in.
+
+The vault is one per Mac or Linux account, whatever `--config` says. `auth
+reset` removes the sessions of every config. It is for a lost or damaged key:
+it asks first, and without a terminal needs `--force`. caremark.com is not told
+of a removal, so a session that was removed here ends there by itself.
+
+A storage name is a profile's own and never changes: the name the profile was
+added with, or for one added since `profiles rename` came, that name and 16
+random hex digits (`storage_name` in the config). So a profile removed and
+added again, or a config made anew, starts signed out.
+
+`profiles leftovers` lists the sessions and browser profiles that no profile in
+this config has, and `--remove <STORAGE_NAME>` deletes one after asking.
+Another `--config` of yours may still use a listed one.
+
+`medrec refresh` finds a source's login by the profile's name. After a rename,
+bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
+--provider-profile <NEW NAME>`.
+
+### Upgrading
+
+Nothing to do for sign-ins: the profiles you have keep their names, sessions,
+browser profiles and labels. Scripts change where they relied on one of these:
+
+- `CAREMARK_PROFILE` is not read. Pass `--profile`.
+- `profiles add` and `profiles remove` print `profile-change/v1`.
+- `profiles add` of a configured profile is exit 2 (it was 0), and `profiles
+  remove` of one that is not is exit 2 (it was 4). A setup step that may run
+  twice checks `profiles list --json` first.
+- A keychain that is out of reach (the process outlived its login session, or
+  runs with another HOME) is exit 5 (it was 1), with `error.reason`
+  `keychain_unreachable`. A vault key that was not given is exit 1 as before,
+  now with `error.reason` `key_not_read`.
+
+Going back to an earlier build works until a profile is added or renamed.
+After that the earlier build refuses the config (exit 1, "was written by a
+newer version") and changes nothing. Before going back, remove each profile
+added since and rename each renamed one back, with this one. A profile removed
+for this is added and signed in again there.
 
 ## Development
 

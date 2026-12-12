@@ -14,14 +14,43 @@ v0.1.0 will be the first release. Breaking against `main` before it:
   exit 2, as for anyone else's label, and no longer moves it. The remedy
   is the `patients label --patient <LABEL> --clear` that frees it.
 
+- **Every command that reads the site or uses its sign-in names its profile
+  with `--profile`.** `CAREMARK_PROFILE` is no longer read. Without the flag it
+  is exit 2, listing the configured profiles, before the keychain is read or a
+  request made.
+- `profiles add` and `profiles remove` print `profile-change/v1` (`action`,
+  `name`), not `profile-add/v1` and `profile-remove/v1`. Adding a configured
+  profile is exit 2 (was 0 with `added: false`), and removing one that is not
+  is exit 2 (was 4).
+- A keychain that is out of reach is exit 5 (was 1),
+  `error.reason` `keychain_unreachable`: the process outlived its login session,
+  or runs with another HOME. A vault key that was not given is exit 1 as before,
+  now with `error.reason` `key_not_read`.
+
 Also:
 
+- `profiles rename <FROM> <TO>`: the profile stays signed in, with its labels
+  and browser profile. `profiles leftovers` lists the sessions and browser
+  profiles that no profile in the config has; `--remove <STORAGE_NAME>` deletes
+  one after asking. A profile added from now on keeps what it has under a
+  storage name of its own, so one removed and added again starts signed out.
+- `auth login` reads the vault's key before the window opens or stdin is read,
+  and stores nothing for a profile that was removed meanwhile.
+- `auth logout` leaves the browser profile in place when the session could not
+  be deleted. `profiles remove` starts with the browser profile, and removes
+  nothing while Chrome is open on it or the keychain is out of reach.
+- A cookie the site changes is written back under a lock, and not for a profile
+  that was removed meanwhile. A read that ends during `auth reset` cannot put
+  its session back.
+- `auth reset` says that it covers every `--config` and that caremark.com is
+  not told.
+- Two caremark commands that change the config at once both land.
+- Pins cli-common v0.56.0 and medical-common v0.6.17. Building needs Rust 1.89.
 - The repository moved to own-your-health/caremark-cli, and medical-common
   and medrec-cli with it. `self-update` reads releases there, the
   medical-common pin and `cargo install --git` name the new owner. The
   FHIR tag system and the keychain service keep their names, so records
   and sign-ins already stored still match. GitHub redirects the old URLs.
-- Pins medical-common v0.6.10 with cli-common v0.33.5, the pair
-  medical-common lists. A `--json` error carries `remedy` (and `reason`, where it has one)
+- A `--json` error carries `remedy` (and `reason`, where it has one)
   apart from the message (cli-common v0.33.4), so a script reads the next
   step without parsing the text.

@@ -1,0 +1,21 @@
+{
+  "synthetic": "Written by caremark's own code at ec6a2aa, before storage names (SessionStore::put, ConfigStore::save), with dummy values. vault_key is the keychain item, made for this file.",
+  "config": {
+    "profiles": {
+      "adult1": {
+        "members": {
+          "p83d6b4affb3e": {
+            "label": "kid1",
+            "member_role": "dependent"
+          }
+        }
+      },
+      "adult2": {}
+    }
+  },
+  "vault": {
+    "70ae2f61cf48afade9def9458e9969ff391a3f1debc3a5a22b48a40f2cec2739.pkv": "UEtWMQ408iVtT25WRZsYRkP5GGnYGGVhCQtbbk08Ue4+hCP2krcuB2Y3S8373Z6QUg32ldFUI+/3zdeMO5EFekQ3AY0ozBIWDSoViIBKUGREjwXIXU/XX5/jJQ8NIjqcxaEIv3gvNmarCG64LZY1zW7L7IvSFi708KCENkeLxKuUGZrUdLFSyMcQfk3yzWVHrJOdhKBXPRWsI7YWgefPvQBLNXuCVugacupxyWOf32y6RL7386GHsfqXsaWJW8qSCJGi9G8A06B0GJ8Hbc6fbNB5hEM3ITS1Fy9PK5K7fQOE6E3vErSAuwhoNtPRN+fmtNTcoTY=",
+    "715018c5412f07e403e79a51da5a8b0e112b96f176e5e550f40cca508494431b.pkv": "UEtWMVLNgp6mwZdgzADL0DnVi/BrEhNtPjjwKKs0w+I/3secVnJxeBBcIlNHrS/CmbAhyAt2UUqnCGwmEkxhUjDT7+VTDq/QmfVuloacwqW2t2WBm9AHpXcZrTVZaZfCL++yDjbl5Scz1Rd8O5YD96ozt1uX//3yjvcTiilw4J5U7xVrSL2n4LW6+9ZyocQ7+2F4/WjkrHFu/lozaGBGmM3AHynSJu+uHCHNPIm4UgaW13IoTFETn/pm5YvpVIe9FZ2fliYtR8KVtwqOQ843eaTTwrQtGab8ROMZAh6+umZWCXC5TgDOgtZ1T/qhpfXU5hroj84="
+  },
+  "vault_key": "{\"format\":1,\"key\":\"abababababababababababababababababababababababababababababababab\"}"
+}

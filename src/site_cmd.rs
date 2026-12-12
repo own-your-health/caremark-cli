@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::time::Duration;
 
-use pk_cli_config::profile::ProfileName;
+use pk_cli_auth::profile::store_renewal;
+use pk_cli_config::profile::StoredProfile;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{dates, output, CliError, Money, Paged, RangeArgs};
 use pk_cli_secrets::Secret;
@@ -56,10 +57,12 @@ pub struct Env {
     pub keys: Option<SiteKeys>,
     /// Today, `YYYY-MM-DD`, for the tests; else the local date.
     pub today: Option<String>,
+    /// Where the config's lock file goes, for a test; `None` is the usual
+    /// `~/.config/caremark`.
+    pub lock_dir: Option<std::path::PathBuf>,
 }
 
 impl Env {
-    /// The binary's: the vault, www.caremark.com, one request a second.
     /// Today as the run sees it: the override, else the local date.
     pub fn today(&self) -> String {
         self.today
@@ -67,6 +70,16 @@ impl Env {
             .unwrap_or_else(|| dates::fmt_iso(dates::today_local()))
     }
 
+    /// caremark's config, as the command line names it.
+    fn config(&self, cli: &Cli) -> ConfigStore {
+        let store = ConfigStore::new(BIN).with_override(cli.config.clone());
+        match &self.lock_dir {
+            Some(dir) => store.with_lock_dir(dir),
+            None => store,
+        }
+    }
+
+    /// The binary's: the vault, www.caremark.com, one request a second.
     pub fn for_binary() -> Result<Env, CliError> {
         Ok(Env {
             sessions: SessionStore::open()?,
@@ -74,6 +87,7 @@ impl Env {
             pace: client::PACE,
             keys: None,
             today: None,
+            lock_dir: None,
         })
     }
 }
@@ -85,7 +99,7 @@ struct Ctx<'a> {
     today: String,
     /// caremark's config: the profile's members and their labels.
     store: ConfigStore,
-    profile: ProfileName,
+    profile: StoredProfile,
 }
 
 impl Ctx<'_> {
@@ -165,12 +179,12 @@ pub fn check_args(cli: &Cli, today: &str) -> Result<(), CliError> {
 /// One member-site command as `profile`, its documents to `out`. The exit
 /// code is not 0 only for an export whose stream ended incomplete (the
 /// trailer carries the error).
-pub fn run(cli: &Cli, env: &Env, profile: &ProfileName, out: &mut dyn Write) -> Result<i32, CliError> {
+pub fn run(cli: &Cli, env: &Env, profile: &StoredProfile, out: &mut dyn Write) -> Result<i32, CliError> {
     let today = env.today();
     check_args(cli, &today)?;
     let session = env.sessions.load(profile)?;
     let read_header = session.cookie_header.expose().to_string();
-    let mut client = Client::new(&session, profile, &env.base, env.pace)?;
+    let mut client = Client::new(&session, profile.name(), &env.base, env.pace)?;
     if let Some(keys) = &env.keys {
         client = client.with_keys(keys.clone());
     }
@@ -178,7 +192,7 @@ pub fn run(cli: &Cli, env: &Env, profile: &ProfileName, out: &mut dyn Write) -> 
         cli,
         client,
         today,
-        store: ConfigStore::new(BIN).with_override(cli.config.clone()),
+        store: env.config(cli),
         profile: profile.clone(),
     };
     let result = match &cli.command {
@@ -201,7 +215,7 @@ pub fn run(cli: &Cli, env: &Env, profile: &ProfileName, out: &mut dyn Write) -> 
         Err(e) => e.exit_code() != 3,
     };
     if keep {
-        write_back(&ctx.client, &env.sessions, profile, &read_header);
+        write_back(&ctx, &env.sessions, &read_header);
     }
     result
 }
@@ -210,9 +224,8 @@ pub fn run(cli: &Cli, env: &Env, profile: &ProfileName, out: &mut dyn Write) -> 
 /// for the in-process tests.
 pub fn run_args(cli: &Cli, env: &Env, out: &mut dyn Write) -> Result<i32, CliError> {
     check_args(cli, &env.today())?;
-    let store = ConfigStore::new(BIN).with_override(cli.config.clone());
-    let profiles = store.load::<crate::app::Config>()?.profiles;
-    let profile = crate::source::site_profile(cli, &profiles)?;
+    let store = env.config(cli);
+    let profile = crate::app::profile_of(cli, &crate::app::configured(&store)?)?;
     if let Command::Patients(PatientsCmd::Label(args)) = &cli.command {
         return crate::labels::run(cli, &store, &profile, args, out).map(|()| 0);
     }
@@ -220,17 +233,18 @@ pub fn run_args(cli: &Cli, env: &Env, out: &mut dyn Write) -> Result<i32, CliErr
 }
 
 /// After a command's reads: the cookies the answers set, written back to
-/// the profile's session, unless a newer sign-in replaced it meanwhile. A
-/// failure is a warning; the output is complete and the stored session
-/// still works.
-fn write_back(client: &Client, store: &SessionStore, profile: &ProfileName, read_header: &str) {
-    let Some(updated) = client.updated_cookie_header() else {
+/// the profile's session under the lock, unless a newer sign-in replaced it
+/// meanwhile or the profile was removed. A failure is a warning; the output is
+/// complete and the stored session still works.
+fn write_back(ctx: &Ctx, store: &SessionStore, read_header: &str) {
+    let Some(updated) = ctx.client.updated_cookie_header() else {
         return;
     };
+    let (profile, profiles) = (&ctx.profile, || crate::app::configured(&ctx.store));
     let result = store
-        .get(profile)
-        .and_then(|current| match rewritten(current.as_ref(), read_header, updated) {
-            Some(session) => store.put(profile, &session),
+        .lock
+        .hold(|| match rewritten(store.get(profile)?.as_ref(), read_header, updated) {
+            Some(session) => store_renewal(profiles, profile, |_| store.put(profile, &session)),
             None => Ok(()),
         });
     if let Err(e) = result {
