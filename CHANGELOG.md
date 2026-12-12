@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.1.0 — 2026-12-12
 
-v0.1.0 will be the first release. Breaking against `main` before it:
+The first release. Breaking against builds of `main` before it:
 
 - `--patient` takes a person's id from `patients list`, or the label
   `patients label` gave them, and never a first name. A name typed on the
