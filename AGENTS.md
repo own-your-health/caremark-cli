@@ -16,10 +16,9 @@ cli-common tag medical-common pins.
 | File | Owns |
 |---|---|
 | `src/cli.rs` | the clap tree |
-| `src/app.rs` | the commands, argument checks, output |
+| `src/app.rs` | the commands, argument checks, output; `Host`, what `profiles` removes and lists for caremark |
 | `src/auth.rs` | `auth login`, `status`, `logout` of one `--profile`, `auth reset`: the browser-profile seams, `--log-requests` |
-| `src/session.rs` | `SessionStore`: get, put and delete a profile's session in the vault; the only code that knows where it lives |
-| `src/source.rs` | which configured profile a command signs in as (`resolve_profile`) |
+| `src/session.rs` | `SessionStore`: what is held for a profile (`Held`), and putting and deleting it in the vault, under `lock`; the only code that knows where it lives |
 | `src/site.rs` | the member site's sign-in: the browser capture, the site's public keys (`SiteKeys`, from env.js), the session check (`SESSION_CHECK_URL`, `judge`) |
 | `src/site_cmd.rs` | the commands that read the site (`patients`, `rx`, `costs`, `records export`, `api`) against an `Env` (the vault and the site, or a test's): the year windows, the fills, the stream |
 | `src/labels.rs` | `patients label`: the household's names for a profile's people, kept in the profile's settings with every person the family read has listed (`record`), so the command sends no request |
@@ -73,12 +72,21 @@ crawling.
   level, and hands them over once the site's session check accepts them
   (`site::Checker`, at most once per `site::CHECK_EVERY`). `--stdin` takes a
   Cookie header copied from DevTools with `--user-agent`.
-- **Session.** The vault entry `<profile>/session`
+- **Session.** The vault entry `<storage name>/session`
   (`pk_cli_auth::vault::Vault::for_binary("caremark")`: one keychain item,
   `vault-key` in `piekstra.caremark`, and an encrypted file per entry under
-  `~/.config/caremark/vault/`). `profiles remove` removes the session and
-  the kept browser profile before the profile; `auth reset` is
-  `Vault::clear`.
+  `~/.config/caremark/vault/`). Its name comes from `StoredProfile::storage()`,
+  never from the profile's name, which a rename changes. Every write and
+  removal goes through `SessionStore::lock`, which is not re-entrant. Only
+  `Held::Lost` may be replaced or removed unread: an error is a keychain that
+  did not give the key, and stops a command with nothing changed. `profiles
+  remove` removes the kept browser profile, the session, then the profile;
+  `auth reset` is `Vault::clear` under the lock.
+- **Profiles.** A command gets its login from `--profile` alone
+  (`app::profile_of`, medical-common DESIGN.md §1.1). `profiles` is
+  cli-common's. The config changes only through `ConfigStore::update`, with the
+  profile found by `Profiles::holder`, so a rename meanwhile is followed and a
+  profile added again under the name is not taken for the old one.
 - **Keys.** The experience API and the session check take the site's public
   client keys, which every visitor's pages read from `/memberportal/env.js`.
   caremark reads them at run time (`site::SiteKeys`) and never stores,
@@ -106,20 +114,22 @@ crawling.
 session, contacts nothing beyond loopback, and reads no real record. Every
 test that runs a credential-reading command sets
 `CAREMARK_KEYCHAIN_SERVICE=piekstra.caremark.hermetic-tests`, a service that
-holds nothing, with a temp `XDG_CONFIG_HOME`: under that variable the vault
+holds nothing, with a temp `XDG_CONFIG_HOME` and `HOME`: under that variable the vault
 is `$XDG_CONFIG_HOME/caremark/vault`, never the owner's, and caremark leaves
 the kept browser profiles alone. No binary test stores a session, so none
 writes or reads a key (the vault reads its key only when an entry exists).
 Unit and in-process tests use `Vault::new(MemoryKeys::new(), dir)`.
 
+- `tests/profile_required.rs`: the command table, with pk-med-records' tests of
+  §1.1.
 - `tests/cli_surface.rs`: every `--help`, exit codes, JSON errors, argument
-  checks before the site is read, profile selection, `NO_COLOR`, a per-test
+  checks before the site is read, `profiles`, `NO_COLOR`, a per-test
   `XDG_CONFIG_HOME`.
 - `tests/site_e2e.rs`: every site command in-process against a loopback
   server answering with `tests/fixtures/site/`, the session in an in-memory
   vault: the windows, the stream, a stream cut short keeping the years
   read before it, the financial summary's unmatched fills as a skip, the
-  refusals as exit codes, the cookie write-back, the human tables.
+  refusals as exit codes, the cookie write-back, the human tables, and what an earlier build stored.
 - `tests/no_personal_data.rs`.
 - Unit tests beside the code: the capture, the session check against a
   loopback server, `api_request`, `refuse`, the cookie jar.

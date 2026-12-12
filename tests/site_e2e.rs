@@ -13,12 +13,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use caremark::app::Config;
 use caremark::cli::Cli;
 use caremark::session::{Session, SessionStore};
 use caremark::site_cmd::{self, Env};
-use clap::{CommandFactory, FromArgMatches};
-use pk_cli_auth::vault::{MemoryKeys, Vault};
-use pk_cli_config::profile::ProfileName;
+use clap::Parser;
+use pk_cli_auth::vault::{KeyStore, MemoryKeys, Vault};
+use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile, NEWER_KEY};
+use pk_cli_config::ConfigStore;
 use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
@@ -75,6 +79,8 @@ struct State {
     seen: Vec<Seen>,
     faults: Vec<Fault>,
     set_cookie: Option<String>,
+    /// Run once, while the next experience read is being answered.
+    meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct Server {
@@ -99,6 +105,13 @@ impl Server {
 
     fn fault(&self, f: Fault) {
         self.state.lock().unwrap().faults.push(f);
+    }
+
+    /// What another caremark does while the next read is being answered. It
+    /// runs on the server's thread: a failure there leaves the read without an
+    /// answer, which fails the command.
+    fn meanwhile(&self, change: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().meanwhile = Some(Box::new(change));
     }
 
     fn seen(&self) -> Vec<Seen> {
@@ -138,6 +151,10 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         headers,
         body,
     };
+    let meanwhile = state.lock().unwrap().meanwhile.take();
+    if let Some(change) = meanwhile {
+        change();
+    }
     let (status, content_type, text, cookie) = {
         let mut st = state.lock().unwrap();
         st.seen.push(seen.clone());
@@ -240,8 +257,14 @@ fn answer(seen: &Seen) -> (u16, &'static str, String) {
     (200, JSON, doc.to_string())
 }
 
-fn adult1() -> ProfileName {
-    ProfileName::parse("adult1").unwrap()
+fn name(name: &str) -> ProfileName {
+    ProfileName::parse(name).unwrap()
+}
+
+/// `adult1` as the test config has it: added before storage names.
+fn adult1() -> StoredProfile {
+    let profiles: Profiles = serde_json::from_str(r#"{"adult1":{}}"#).unwrap();
+    profiles.stored(&name("adult1")).unwrap()
 }
 
 /// A household's command line: a temp config with profile `adult1`, its
@@ -251,6 +274,7 @@ struct Household {
     env: Env,
     config: PathBuf,
     dir: PathBuf,
+    keys: Arc<MemoryKeys>,
 }
 
 impl Household {
@@ -282,7 +306,8 @@ impl Household {
         let dir = tmp("house");
         let config = dir.join("config.json");
         std::fs::write(&config, r#"{"profiles":{"adult1":{}}}"#).unwrap();
-        let sessions = SessionStore::with_vault(Vault::new(MemoryKeys::new(), dir.join("vault")));
+        let keys = Arc::new(MemoryKeys::new());
+        let sessions = SessionStore::with_vault(Vault::new(keys.clone(), dir.join("vault")));
         sessions
             .put(
                 &adult1(),
@@ -300,28 +325,33 @@ impl Household {
             pace: Duration::ZERO,
             keys: None,
             today: Some(TODAY.into()),
+            lock_dir: Some(dir.clone()),
         };
         Household {
             server,
             env,
             config,
             dir,
+            keys,
         }
     }
 
     /// `caremark --config <tmp> --profile adult1 <args>`: the exit code and
     /// what went to stdout.
     fn run(&self, args: &[&str]) -> Result<(i32, Vec<u8>), pk_cli_core::CliError> {
+        self.run_as("adult1", args)
+    }
+
+    fn run_as(&self, profile: &str, args: &[&str]) -> Result<(i32, Vec<u8>), pk_cli_core::CliError> {
         let mut argv = vec![
             "caremark",
             "--config",
             self.config.to_str().unwrap(),
             "--profile",
-            "adult1",
+            profile,
         ];
         argv.extend_from_slice(args);
-        let matches = Cli::command().try_get_matches_from(&argv).unwrap();
-        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let cli = Cli::try_parse_from(&argv).unwrap();
         let mut out = Vec::new();
         let code = site_cmd::run_args(&cli, &self.env, &mut out)?;
         Ok((code, out))
@@ -343,6 +373,16 @@ impl Household {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         (code, lines)
+    }
+
+    /// Another caremark's store over the same vault.
+    fn open(&self) -> SessionStore {
+        SessionStore::with_vault(Vault::new(self.keys.clone(), self.dir.join("vault")))
+    }
+
+    fn config_store(&self) -> ConfigStore {
+        let store = ConfigStore::new("caremark").with_override(Some(self.config.clone()));
+        store.with_lock_dir(&self.dir)
     }
 
     fn stored(&self) -> Session {
@@ -1328,6 +1368,102 @@ fn a_rotated_cookie_is_written_back_after_success() {
     h.json(&["patients", "list"]);
     assert!(h.stored().cookie_header.expose().contains("CVS_ONESITE_TOKEN=rotated"));
     assert_eq!(h.stored().captured_at, "2026-01-02T03:04:05Z");
+}
+
+/// The cookies the answers set go to the session the command read. A newer
+/// sign-in keeps its own, and a profile that was removed, or removed and added
+/// again, gets none.
+#[test]
+fn a_cookie_is_not_written_over_another_sign_in() {
+    for case in ["signed in again", "removed", "added again"] {
+        let h = Household::new();
+        // The config and the vault change while the family read is answered.
+        let config = h.config_store();
+        let (store, newer) = (h.open(), "CVS_ONESITE_TOKEN=newer; visitor=dummy");
+        h.server.meanwhile(move || match case {
+            "signed in again" => {
+                let session = Session::new(Secret::new(newer), None);
+                store.lock.store_signin(|| store.put(&adult1(), &session)).unwrap();
+            }
+            _ => {
+                let gone = |c: &mut Config| {
+                    assert!(c.profiles.remove(&name("adult1")));
+                    Ok(case == "removed" || c.profiles.add(name("adult1")))
+                };
+                assert!(config.update(gone).unwrap());
+            }
+        });
+        h.server.state.lock().unwrap().set_cookie = Some("CVS_ONESITE_TOKEN=rotated; Path=/".into());
+        h.json(&["patients", "list"]);
+        let kept = h.stored().cookie_header.expose().to_string();
+        assert!(!kept.contains("rotated"), "{case}: {kept}");
+        assert_eq!(kept.contains("newer"), case == "signed in again", "{case}");
+    }
+}
+
+/// What caremark stored before storage names
+/// (`fixtures/written-before-storage-names.json`) is read with no sign-in and
+/// no new key: the session, a person's label and the browser profile. A rename
+/// moves none of it, and the config keeps the shape that build reads until
+/// then.
+#[test]
+fn what_an_earlier_build_stored_works_without_a_new_sign_in() {
+    let mut h = Household::unlabelled();
+    let old: Value = serde_json::from_str(include_str!("fixtures/written-before-storage-names.json")).unwrap();
+    std::fs::write(&h.config, old["config"].to_string()).unwrap();
+    let vault = h.dir.join("old").join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    for (file, sealed) in old["vault"].as_object().unwrap() {
+        let bytes = STANDARD.decode(sealed.as_str().unwrap()).unwrap();
+        std::fs::write(vault.join(file), bytes).unwrap();
+    }
+    let keys = Arc::new(MemoryKeys::new());
+    keys.set("vault-key", &Secret::new(old["vault_key"].as_str().unwrap()))
+        .unwrap();
+    h.env.sessions = SessionStore::with_vault(Vault::new(keys.clone(), &vault));
+    // Chrome's profile was kept here, by the profile's name.
+    std::fs::create_dir_all(h.dir.join("piekstra.caremark/browser-profile-adult1")).unwrap();
+    let files = || {
+        let all = std::fs::read_dir(&vault).unwrap();
+        let mut all: Vec<String> = all.map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        all.retain(|f| !f.starts_with('.'));
+        all.sort();
+        all
+    };
+    let before = files();
+    assert_eq!(before.len(), 2);
+    let labels = |profile: &str| {
+        let (code, out) = h.run_as(profile, &["patients", "list", "--json"]).unwrap();
+        assert_eq!(code, 0);
+        let list: Value = serde_json::from_slice(&out).unwrap();
+        let items = list["items"].as_array().unwrap().clone();
+        items
+            .iter()
+            .filter_map(|p| p["label"].as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let raw = || std::fs::read_to_string(&h.config).unwrap();
+    assert_eq!(labels("adult1"), ["kid1"]);
+    assert!(
+        !raw().contains(NEWER_KEY) && !raw().contains("storage_name"),
+        "{}",
+        raw()
+    );
+
+    let rename = |c: &mut Config| c.profiles.rename(&name("adult1"), &name("home"));
+    h.config_store().update(rename).unwrap();
+    assert_eq!(labels("home"), ["kid1"]);
+    let home = h
+        .config_store()
+        .load::<Config>()
+        .unwrap()
+        .profiles
+        .stored(&name("home"))
+        .unwrap();
+    assert!(pk_cli_browser::named_profile_exists_in(&h.dir, "caremark", home.storage()).unwrap());
+    assert_eq!(files(), before);
+    assert_eq!(keys.writes(), 1, "the key stays the one that was there");
+    assert!(raw().contains(NEWER_KEY));
 }
 
 #[test]

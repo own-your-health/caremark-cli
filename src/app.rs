@@ -1,16 +1,18 @@
 //! The commands.
 
-use clap::{CommandFactory, FromArgMatches};
-use pk_cli_config::profile::{ProfileName, Profiles};
+use clap::{CommandFactory, Parser};
+use pk_cli_config::profile::command::{run_without_adopt, update_in, Change, DropEntry, ProfileHost};
+use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
+use pk_cli_config::profile::{Profiles, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{output, CliError};
 use pk_cli_selfupdate::Updater;
+use pk_med_records::{refuse_profile, require_profile, EarlierSignIns};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::cli::*;
-use crate::source;
 
 const REPO: &str = "own-your-health/caremark-cli";
 /// `info`'s profiles: health-records/v1.
@@ -41,8 +43,24 @@ impl Ctx<'_> {
     }
 
     fn profiles(&self) -> Result<Profiles, CliError> {
-        Ok(self.store.load::<Config>()?.profiles)
+        configured(&self.store)
     }
+
+    fn profile(&self) -> Result<StoredProfile, CliError> {
+        profile_of(self.cli, &self.profiles()?)
+    }
+
+    /// For a command that uses no one profile's sign-in: `--profile` is exit 2.
+    fn no_profile(&self, command: &str) -> Result<(), CliError> {
+        refuse_profile(self.cli.profile.profile.as_deref(), BIN, command)
+    }
+}
+
+/// The login `--profile` names, which must be configured: exit 2 otherwise,
+/// before any keychain read or request.
+pub(crate) fn profile_of(cli: &Cli, configured: &Profiles) -> Result<StoredProfile, CliError> {
+    let given = cli.profile.profile.as_deref();
+    require_profile(given, configured, BIN, EarlierSignIns::Never)
 }
 
 /// Now as RFC 3339 UTC, to the second.
@@ -64,44 +82,46 @@ pub fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let matches = Cli::command().get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    let flag = source::profile_flag_given(&matches);
-    if let Err(e) = run(&cli, flag) {
+    let cli = Cli::parse();
+    if let Err(e) = run(&cli) {
         std::process::exit(output::fail(&e, cli.common.json));
     }
 }
 
-/// `profile_flag`: whether `--profile` was on the command line (not only in
-/// `CAREMARK_PROFILE`).
-pub fn run(cli: &Cli, profile_flag: bool) -> Result<(), CliError> {
+pub fn run(cli: &Cli) -> Result<(), CliError> {
     let ctx = Ctx {
         cli,
         store: ConfigStore::new(BIN).with_override(cli.config.clone()),
     };
     match &cli.command {
         Command::Auth(AuthCmd::Reset { force }) => {
-            source::no_profile(profile_flag, "auth reset")?;
-            crate::auth::reset(*force, cli.common.interactive(), cli.common.json, cli.common.quiet)
+            ctx.no_profile("auth reset")?;
+            crate::auth::reset(
+                *force,
+                cli.common.interactive(),
+                cli.common.json,
+                cli.common.quiet,
+                || ctx.profiles(),
+            )
         }
         Command::Auth(cmd) => auth(&ctx, cmd),
         Command::Config(cmd) => {
-            source::no_profile(profile_flag, "config")?;
+            ctx.no_profile("config")?;
             config(&ctx, cmd)
         }
         Command::Profiles(cmd) => {
-            source::no_profile(profile_flag, "profiles")?;
-            profiles_cmd(&ctx, cmd)
+            ctx.no_profile("profiles")?;
+            run_without_adopt(cmd, &Host(&ctx.store), &cli.common)
         }
         Command::Patients(PatientsCmd::Label(args)) => {
             // No request and no secret: the members are in the config.
-            let profile = source::site_profile(cli, &ctx.profiles()?)?;
+            let profile = ctx.profile()?;
             let stdout = std::io::stdout();
             crate::labels::run(cli, &ctx.store, &profile, args, &mut stdout.lock())
         }
         Command::Patients(_) | Command::Rx(_) | Command::Costs(_) | Command::Records(_) | Command::Api(_) => site(&ctx),
         Command::SelfUpdate(args) => {
-            source::no_profile(profile_flag, "self-update")?;
+            ctx.no_profile("self-update")?;
             Updater {
                 repo: REPO.into(),
                 binary: BIN.into(),
@@ -111,12 +131,12 @@ pub fn run(cli: &Cli, profile_flag: bool) -> Result<(), CliError> {
             .run(args, cli.common.json, cli.common.quiet)
         }
         Command::Completions { shell } => {
-            source::no_profile(profile_flag, "completions")?;
+            ctx.no_profile("completions")?;
             clap_complete::generate(*shell, &mut Cli::command(), BIN, &mut std::io::stdout());
             Ok(())
         }
         Command::Info => {
-            source::no_profile(profile_flag, "info")?;
+            ctx.no_profile("info")?;
             output::json(&info());
             Ok(())
         }
@@ -156,11 +176,9 @@ pub fn info() -> serde_json::Value {
 
 fn auth(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
     let quiet = ctx.cli.common.quiet;
-    // Flags are checked before the profile: a refused combination is exit 2
-    // whatever the profile.
-    let profile = source::site_profile(ctx.cli, &ctx.profiles()?)?;
+    let profile = ctx.profile()?;
     match cmd {
-        AuthCmd::Login(args) => crate::auth::login(args, &profile, ctx.json(), quiet),
+        AuthCmd::Login(args) => crate::auth::login(args, &profile, ctx.json(), quiet, || ctx.profiles()),
         AuthCmd::Status => crate::auth::status(&profile, ctx.json(), quiet),
         AuthCmd::Logout => crate::auth::logout(&profile, ctx.json(), quiet),
         AuthCmd::Reset { .. } => unreachable!("run() handles auth reset"),
@@ -169,81 +187,40 @@ fn auth(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
 
 // -------------------------------------------------------------- profiles
 
-/// `profiles list|add|remove` (cli-common DESIGN.md §2.5): the logins, by
-/// name, in the config. Removing one removes what caremark keeps for it
-/// first.
-fn profiles_cmd(ctx: &Ctx, cmd: &ProfilesCmd) -> Result<(), CliError> {
-    match cmd {
-        ProfilesCmd::List => {
-            let cfg: Config = ctx.store.load()?;
-            let list = cfg.profiles.list();
-            if ctx.json() {
-                output::json(&serde_json::to_value(&list).unwrap_or_default());
-            } else if list.profiles.is_empty() {
-                ctx.note(&format!(
-                    "no profiles: `{BIN} profiles add <NAME>`, one per caremark.com account"
-                ));
-            } else {
-                for p in &list.profiles {
-                    println!("{}", p.name);
-                }
-            }
+/// The profiles in the config as it is now.
+pub(crate) fn configured(store: &ConfigStore) -> Result<Profiles, CliError> {
+    Ok(store.load::<Config>()?.profiles)
+}
+
+/// What caremark keeps for a profile beside its config entry: the vault entry
+/// and the browser profile, under its storage name.
+struct Host<'a>(&'a ConfigStore);
+
+impl ProfileHost for Host<'_> {
+    type Help = Help;
+    fn bin(&self) -> &str {
+        BIN
+    }
+    fn load(&self) -> Result<Profiles, CliError> {
+        configured(self.0)
+    }
+    fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
+        self.update(&mut |now| {
+            *now = profiles.clone();
             Ok(())
-        }
-        ProfilesCmd::Add { name } => {
-            let name = ProfileName::parse(name)?;
-            let mut cfg: Config = ctx.store.load()?;
-            let added = cfg.profiles.add(name.clone());
-            if added {
-                ctx.store.save(&cfg)?;
-            }
-            output::emit(
-                ctx.json(),
-                "profile-add",
-                json!({ "profile": name.as_str(), "added": added }),
-                |_| {
-                    ctx.note(&if added {
-                        format!("added profile {name}; sign in with `{BIN} auth login --browser --profile {name}`")
-                    } else {
-                        format!("profile {name} is already configured")
-                    })
-                },
-            );
-            Ok(())
-        }
-        ProfilesCmd::Remove { name, force } => {
-            let name = ProfileName::parse(name)?;
-            // Whether it can ask, before the config or the vault is read.
-            pk_cli_core::confirm::require_confirmable(*force, ctx.cli.common.interactive(), "remove a profile")?;
-            let cfg: Config = ctx.store.load()?;
-            if !cfg.profiles.contains(&name) {
-                return Err(CliError::NotFound(format!("no profile `{name}`"))
-                    .with_remedy(format!("`{BIN} profiles list` shows the configured ones")));
-            }
-            pk_cli_core::confirm::confirm(
-                *force,
-                &format!("Remove profile {name}, its stored session and its browser profile?"),
-            )?;
-            let done = crate::auth::forget_login(&name)?;
-            let mut cfg: Config = ctx.store.load()?;
-            cfg.profiles.remove(&name);
-            ctx.store.save(&cfg)?;
-            let mut v = json!({ "profile": name.as_str(), "session_removed": done.session_removed });
-            if let Some(removed) = done.browser_profile_removed {
-                v["browser_profile_removed"] = removed.into();
-            }
-            output::emit(ctx.json(), "profile-remove", v, |_| {
-                ctx.note(&format!(
-                    "removed profile {name}: {}",
-                    if done.session_removed {
-                        "its session was removed"
-                    } else {
-                        "no session was stored"
-                    }
-                ))
-            });
-            Ok(())
-        }
+        })
+    }
+    fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+        update_in(self.0, |cfg: &mut Config| &mut cfg.profiles, change)
+    }
+    fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
+        crate::auth::remove_login(gone, drop_entry)
+    }
+    fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+        crate::auth::leftovers(args, found)
+    }
+    fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
+        crate::auth::remove_leftover(left)
     }
 }
 
@@ -283,7 +260,7 @@ fn config(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
 /// the site.
 fn site(ctx: &Ctx) -> Result<(), CliError> {
     crate::site_cmd::check_args(ctx.cli, &pk_cli_core::dates::fmt_iso(pk_cli_core::dates::today_local()))?;
-    let profile = source::site_profile(ctx.cli, &ctx.profiles()?)?;
+    let profile = ctx.profile()?;
     let env = crate::site_cmd::Env::for_binary()?;
     let stdout = std::io::stdout();
     let code = crate::site_cmd::run(ctx.cli, &env, &profile, &mut stdout.lock())?;

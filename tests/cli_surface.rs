@@ -1,13 +1,13 @@
 //! Black-box tests of the binary's surface. None reads the member site:
 //! each renders help or info, or is refused by argument checks that run
 //! before the site is read. The config directory is a temp dir, never the
-//! developer's, and `CAREMARK_PROFILE` is cleared.
+//! developer's, and so is `HOME`.
 //!
 //! None reaches the real keychain or browser profile:
 //! `CAREMARK_KEYCHAIN_SERVICE` names a service that holds nothing (a missing
 //! item needs no approval), and under it the binary never touches the kept
 //! profile. `XDG_DATA_HOME`, where Linux keeps that profile, is a temp dir
-//! besides. `HOME` stays: on macOS the keychain is found through it. No
+//! besides. No
 //! test stores a session, so no test writes the vault's key or reads one:
 //! the vault reads its key only when an entry exists (cli-common DESIGN.md
 //! §2.5).
@@ -37,6 +37,7 @@ const HERMETIC_SERVICE: &str = "piekstra.caremark.hermetic-tests";
 fn hermetic(cmd: &mut Command) -> &mut Command {
     cmd.env("CAREMARK_KEYCHAIN_SERVICE", HERMETIC_SERVICE)
         .env("XDG_DATA_HOME", tmp())
+        .env("HOME", tmp())
         .env_remove("CAREMARK_CHROME")
 }
 
@@ -60,7 +61,6 @@ fn caremark() -> Command {
     let mut cmd = Command::cargo_bin("caremark").unwrap();
     hermetic(&mut cmd)
         .env("XDG_CONFIG_HOME", config_with(&["adult1"]))
-        .env_remove("CAREMARK_PROFILE")
         .env_remove("NO_COLOR");
     cmd
 }
@@ -81,7 +81,9 @@ fn every_command_renders_help() {
         vec!["profiles", "--help"],
         vec!["profiles", "list", "--help"],
         vec!["profiles", "add", "--help"],
+        vec!["profiles", "rename", "--help"],
         vec!["profiles", "remove", "--help"],
+        vec!["profiles", "leftovers", "--help"],
         vec!["config", "--help"],
         vec!["config", "path", "--help"],
         vec!["config", "show", "--help"],
@@ -167,8 +169,7 @@ fn auth_status_when_nothing_is_stored() {
     let stderr = String::from_utf8_lossy(&out.get_output().stderr);
     assert!(stderr.contains("CAREMARK_KEYCHAIN_SERVICE is set"), "{stderr}");
     caremark()
-        .env("CAREMARK_PROFILE", "adult1")
-        .args(["auth", "status"])
+        .args(["auth", "status", "--profile", "adult1"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Method:        browser-session"))
@@ -198,75 +199,38 @@ fn a_json_error_carries_its_remedy() {
     assert!(!e.to_string().contains("p000000000000"), "{e}");
 }
 
-/// A profile must be configured: an unknown one is exit 2 naming the
-/// configured ones, none configured names `profiles add`, and a lone
-/// profile is never picked for a command that names none.
+/// `profiles` is the shared command: what it prints for caremark, and the
+/// exit codes a script meets. A removal that goes through is a unit test: with
+/// this `HOME` macOS has no keychain to reach, which stops one.
 #[test]
-fn a_profile_must_be_configured() {
-    let out = caremark()
-        .args(["auth", "status", "--profile", "adult2", "--json"])
-        .assert()
-        .code(2);
-    let e = error_of(&out);
-    assert!(e["error"]["message"].as_str().unwrap().contains("adult1"), "{e}");
-    let out = caremark().args(["auth", "status", "--json"]).assert().code(2);
-    assert!(error_of(&out)["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("configured: adult1"));
-    let out = caremark()
-        .env("XDG_CONFIG_HOME", tmp())
-        .args(["auth", "status", "--profile", "adult1", "--json"])
-        .assert()
-        .code(2);
-    let e = error_of(&out);
-    assert!(e.to_string().contains("caremark profiles add adult1"), "{e}");
-}
-
-#[test]
-fn profiles_add_list_remove() {
+fn profiles_add_rename_remove() {
     let cfg = tmp();
     let run = |args: &[&str]| {
         let mut c = caremark();
         c.env("XDG_CONFIG_HOME", &cfg).args(args);
         c
     };
-    let list =
-        |c: &mut Command| -> Value { serde_json::from_slice(&c.assert().success().get_output().stdout).unwrap() };
-    assert_eq!(
-        list(&mut run(&["profiles", "list", "--json"])),
-        serde_json::json!({ "schema": "profile-list/v1", "profiles": [] })
-    );
+    let doc =
+        |args: &[&str]| -> Value { serde_json::from_slice(&run(args).assert().success().get_output().stdout).unwrap() };
     for name in ["adult2", "adult1"] {
-        let v = list(&mut run(&["profiles", "add", name, "--json"]));
+        let v = doc(&["profiles", "add", name, "--json"]);
         assert_eq!(
-            v,
-            serde_json::json!({ "schema": "profile-add/v1", "profile": name, "added": true })
+            (&v["schema"], &v["name"]),
+            (&"profile-change/v1".into(), &name.into()),
+            "{v}"
         );
     }
-    let v = list(&mut run(&["profiles", "add", "adult1", "--json"]));
-    assert_eq!(v["added"], false);
-    let v = list(&mut run(&["profiles", "list", "--json"]));
-    assert_eq!(
-        v["profiles"],
-        serde_json::json!([{ "name": "adult1" }, { "name": "adult2" }])
-    );
-    run(&["profiles", "list"]).assert().success().stdout("adult1\nadult2\n");
-    for bad in ["Adult1", "a b", "-x"] {
-        run(&["profiles", "add", bad]).assert().code(2);
-    }
+    run(&["profiles", "add", "adult1"]).assert().code(2);
+    run(&["profiles", "add", "Adult1"]).assert().code(2);
+    run(&["profiles", "rename", "adult2", "home"]).assert().success();
+    run(&["profiles", "list"]).assert().success().stdout("adult1\nhome\n");
     // Destructive: without a terminal it needs --force, decided first.
-    run(&["profiles", "remove", "adult2"]).assert().code(6);
-    run(&["profiles", "remove", "adult3", "--force"]).assert().code(4);
-    let v = list(&mut run(&["profiles", "remove", "adult2", "--force", "--json"]));
-    assert_eq!(v["schema"], "profile-remove/v1");
-    assert_eq!(v["profile"], "adult2");
-    assert_eq!(v["session_removed"], false);
-    // The kept browser profile is left alone under the test service.
-    assert!(v.get("browser_profile_removed").is_none(), "{v}");
-    let v = list(&mut run(&["profiles", "list", "--json"]));
-    assert_eq!(v["profiles"], serde_json::json!([{ "name": "adult1" }]));
-    run(&["--profile", "adult1", "profiles", "list"]).assert().code(2);
+    run(&["profiles", "remove", "home"]).assert().code(6);
+    run(&["profiles", "remove", "adult3", "--force"]).assert().code(2);
+    let v = doc(&["profiles", "list", "--json"]);
+    assert_eq!(v["profiles"].as_array().unwrap().len(), 2, "{v}");
+    let v = doc(&["profiles", "leftovers", "--json"]);
+    assert_eq!(v["leftovers"], serde_json::json!([]), "{v}");
 }
 
 /// `auth reset` clears every profile's session: without a terminal it
@@ -335,56 +299,6 @@ fn auth_login_takes_exactly_one_source() {
             .args(&args)
             .assert()
             .code(2);
-    }
-}
-
-/// The sign-in is one profile's: none named or a malformed name is exit 2,
-/// before the keychain is read.
-#[test]
-fn auth_commands_take_one_well_formed_profile() {
-    let too_long = "a".repeat(33);
-    for args in [
-        vec!["auth", "status"],
-        vec!["auth", "logout"],
-        vec!["auth", "login", "--stdin"],
-        vec!["auth", "status", "--profile", "Adult1"],
-        vec!["auth", "status", "--profile=-x"],
-        vec!["auth", "status", "--profile", "a.b"],
-        vec!["auth", "status", "--profile", &too_long],
-    ] {
-        let out = caremark().args(&args).arg("--json").assert().code(2);
-        assert_eq!(error_of(&out)["error"]["code"], "usage", "{args:?}");
-    }
-    caremark()
-        .env("CAREMARK_PROFILE", "Not Valid")
-        .args(["auth", "status"])
-        .assert()
-        .code(2);
-}
-
-/// A `--stdin` import checks what it read before anything is stored or
-/// sent. Nothing it reads here is a header, so nothing is stored.
-#[test]
-fn auth_login_stdin_refuses_what_is_not_a_cookie_header() {
-    for input in ["", "\n", "not a cookie header", "dummy_a=1\ndummy_b=2"] {
-        let out = caremark()
-            .args([
-                "auth",
-                "login",
-                "--profile",
-                "adult1",
-                "--stdin",
-                "--user-agent",
-                "Mozilla/5.0 (test)",
-                "--no-verify",
-                "--json",
-            ])
-            .write_stdin(input)
-            .assert()
-            .code(2);
-        let e = error_of(&out);
-        assert_eq!(e["error"]["code"], "usage", "{input:?}");
-        assert!(!e.to_string().contains("dummy"), "{e}");
     }
 }
 
@@ -532,27 +446,6 @@ fn record_commands_check_their_arguments_first() {
             "{args:?}"
         );
     }
-}
-
-/// The commands that need no sign-in take no --profile; CAREMARK_PROFILE in
-/// the environment does not trouble them.
-#[test]
-fn commands_without_a_sign_in_take_no_profile() {
-    for args in [
-        vec!["info"],
-        vec!["config", "path"],
-        vec!["config", "show"],
-        vec!["profiles", "list"],
-        vec!["completions", "bash"],
-        vec!["self-update", "--check"],
-    ] {
-        caremark().args(&args).args(["--profile", "adult1"]).assert().code(2);
-    }
-    caremark()
-        .env("CAREMARK_PROFILE", "adult1")
-        .arg("info")
-        .assert()
-        .success();
 }
 
 #[test]

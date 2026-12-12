@@ -49,20 +49,22 @@ dev:
 # Offline smoke test: no network, no real record, and never the real
 # keychain, vault or browser profile: CAREMARK_KEYCHAIN_SERVICE names a
 # service that holds nothing, with the vault under target/smoke-config, and
-# caremark leaves the kept profiles alone. Nothing is stored, so no key is
-# read.
+# caremark leaves the kept profiles alone. HOME is there too: a config write
+# takes its lock under it. Nothing is stored, so no key is read.
 HERMETIC := CAREMARK_KEYCHAIN_SERVICE=piekstra.caremark.hermetic-tests XDG_DATA_HOME=$(CURDIR)/target/smoke-data \
-	XDG_CONFIG_HOME=$(CURDIR)/target/smoke-config
+	XDG_CONFIG_HOME=$(CURDIR)/target/smoke-config HOME=$(CURDIR)/target/smoke-home
 SMOKE_COMMANDS := "auth login" "auth status" "auth logout" "auth reset" "profiles list" "profiles add" \
-	"profiles remove" "config path" "config show" "patients list" "rx list" costs "records export" api info \
+	"profiles rename" "profiles remove" "profiles leftovers" "config path" "config show" "patients list" "rx list" costs "records export" api info \
 	completions self-update
 smoke: build
 	@./target/debug/$(BIN) --version >/dev/null
-	@env -u CAREMARK_PROFILE ./target/debug/$(BIN) info >/dev/null
-	@env -u CAREMARK_PROFILE ./target/debug/$(BIN) completions bash >/dev/null
+	@./target/debug/$(BIN) info >/dev/null
+	@./target/debug/$(BIN) completions bash >/dev/null
 	@rm -rf target/smoke-config
 	@$(HERMETIC) ./target/debug/$(BIN) -q profiles add smoke >/dev/null
 	@$(HERMETIC) ./target/debug/$(BIN) -q auth status --profile smoke --json >/dev/null
+	@$(HERMETIC) ./target/debug/$(BIN) -q auth status --json >/dev/null 2>&1; \
+		test $$? -eq 2 || { echo "smoke: auth status without --profile is not exit 2"; exit 1; }
 	@$(HERMETIC) ./target/debug/$(BIN) api GET /x --profile smoke --json >/dev/null 2>&1; \
 		test $$? -eq 3 || { echo "smoke: api without a session is not exit 3"; exit 1; }
 	@for c in $(SMOKE_COMMANDS); do \

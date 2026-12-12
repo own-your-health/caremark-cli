@@ -19,6 +19,11 @@ EXAMPLEPRIL, a reversed fill of SAMPLESTATIN and an older paid one; Sam has
 one claim of SAMPLEZOLE, with no amounts, and one fill of TESTOCILLIN that
 only the financial summary lists.
 
+`written-before-storage-names.json` is a config, a vault (its files in base64)
+and the vault's key, written by caremark's own code at `ec6a2aa` with dummy
+values: two profiles, each with a session, and one labelled person. The key was
+made for this file.
+
 ## The dummies
 
 `tests/no_personal_data.rs` checks every identity-bearing key, wherever it is

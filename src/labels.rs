@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use pk_cli_config::profile::ProfileName;
+use pk_cli_config::profile::{ProfileName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
 use pk_med_records::dto::{kind, relationship};
@@ -80,14 +80,34 @@ impl Members {
     }
 }
 
+/// Change `profile`'s settings in one locked read-modify-write
+/// (`ConfigStore::update`), so a change another run of caremark makes
+/// meanwhile is kept. A rename meanwhile is followed; a profile that was
+/// removed is an error, also when its name was added again. Nothing is
+/// written when `change` fails or changes nothing.
+fn update<R>(
+    store: &ConfigStore,
+    profile: &StoredProfile,
+    change: impl FnOnce(&mut Members) -> Result<R, CliError>,
+) -> Result<R, CliError> {
+    store.update(|config: &mut Config| {
+        let name = config.profiles.holder(profile)?;
+        let mut members: Members = config.profiles.settings(&name)?;
+        let done = change(&mut members)?;
+        config.profiles.set_settings(&name, &members)?;
+        Ok(done)
+    })
+}
+
 /// After a family read: `people` with the labels the profile holds for
 /// them, and the members the read listed added to the profile's settings.
 /// None is removed, so an answer that lists fewer people keeps every label.
 /// The config is written only when a member is new or their role changed,
 /// and then from a fresh read of it, changing no label: a `patients label`
 /// saved since the first read keeps its label.
-pub fn record(store: &ConfigStore, profile: &ProfileName, people: &mut [Person]) -> Result<(), CliError> {
-    let members: Members = store.load::<Config>()?.profiles.settings(profile)?;
+pub fn record(store: &ConfigStore, profile: &StoredProfile, people: &mut [Person]) -> Result<(), CliError> {
+    let profiles = store.load::<Config>()?.profiles;
+    let members: Members = profiles.settings(&profiles.holder(profile)?)?;
     let stale = |p: &Person, m: Option<&Member>| {
         m.is_none_or(|m| m.member_role.as_deref() != p.role || m.signed_in != p.signed_in || m.unlisted)
     };
@@ -100,26 +120,25 @@ pub fn record(store: &ConfigStore, profile: &ProfileName, people: &mut [Person])
     if !changed {
         return Ok(());
     }
-    let mut config = store.load::<Config>()?;
-    let mut fresh: Members = config.profiles.settings(profile)?;
-    for (id, m) in fresh.members.iter_mut() {
-        m.unlisted = !people.iter().any(|p| &p.id == id);
-    }
-    for p in people.iter() {
-        let m = fresh.members.entry(p.id.clone()).or_default();
-        m.member_role = p.role.map(str::to_string);
-        m.signed_in = p.signed_in;
-        m.unlisted = false;
-    }
-    config.profiles.set_settings(profile, &fresh)?;
-    store.save(&config)
+    update(store, profile, |fresh| {
+        for (id, m) in fresh.members.iter_mut() {
+            m.unlisted = !people.iter().any(|p| &p.id == id);
+        }
+        for p in people.iter() {
+            let m = fresh.members.entry(p.id.clone()).or_default();
+            m.member_role = p.role.map(str::to_string);
+            m.signed_in = p.signed_in;
+            m.unlisted = false;
+        }
+        Ok(())
+    })
 }
 
 /// `patients label --profile <NAME> --patient <ID> (<WHO> | --clear)`.
 pub fn run(
     cli: &Cli,
     store: &ConfigStore,
-    profile: &ProfileName,
+    profile: &StoredProfile,
     args: &LabelArgs,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -133,11 +152,29 @@ pub fn run(
         (None, true) => None,
         _ => return Err(CliError::Usage("give a label or --clear, one of the two".into())),
     };
-    let mut config = store.load::<Config>()?;
-    let mut members: Members = config.profiles.settings(profile)?;
+    let (id, member) = update(store, profile, |members| {
+        set_label(members, profile.name(), &args.patient, who)
+    })?;
+    if member.unlisted {
+        note(
+            cli,
+            "this person was not in the latest `patients list`: they may have left the account",
+        );
+    }
+    print(cli, out, &id, &member)
+}
+
+/// Give the member `patient` names the label `who`, or none. Their id and
+/// what is kept of them now.
+fn set_label(
+    members: &mut Members,
+    profile: &ProfileName,
+    patient: &str,
+    who: Option<String>,
+) -> Result<(String, Member), CliError> {
     // No echo of --patient: it may be an id, which is a digest of short
     // identifiers (medical-common PRIVACY.md).
-    let q = args.patient.trim();
+    let q = patient.trim();
     let id = match members.members.keys().find(|id| is_the_id(q, id)) {
         Some(id) => id.clone(),
         None => match members.by_label(q) {
@@ -175,24 +212,13 @@ pub fn run(
             );
         }
     }
-    if members.members.get(&id).is_some_and(|m| m.unlisted) {
-        note(
-            cli,
-            "this person was not in the latest `patients list`: they may have left the account",
-        );
-    }
     let member = members
         .members
         .get_mut(&id)
         .expect("the id was found among the members");
-    let before = config.profiles.settings::<Members>(profile)?;
     member.label = who;
     let member = member.clone();
-    if members != before {
-        config.profiles.set_settings(profile, &members)?;
-        store.save(&config)?;
-    }
-    print(cli, out, &id, &member)
+    Ok((id, member))
 }
 
 /// `w` as one shell word: as it is when it needs no quoting, else in single
@@ -254,26 +280,69 @@ mod tests {
         }
     }
 
+    fn stored(store: &ConfigStore, name: &str) -> StoredProfile {
+        let profiles = store.load::<Config>().unwrap().profiles;
+        profiles.stored(&ProfileName::parse(name).unwrap()).unwrap()
+    }
+
+    /// A family read records its people for the profile it started as: under
+    /// the new name after a rename, and not at all for a profile added again
+    /// under the same name.
+    #[test]
+    fn people_go_to_the_profile_the_read_started_as() {
+        let dir = std::env::temp_dir().join(format!("caremark-labels-holder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"profiles":{"adult1":{}}}"#).unwrap();
+        let store = ConfigStore::new(BIN).with_override(Some(path)).with_lock_dir(&dir);
+        let name = |n: &str| ProfileName::parse(n).unwrap();
+        let members = |n: &str| {
+            let profiles = store.load::<Config>().unwrap().profiles;
+            profiles.settings::<Members>(&name(n)).unwrap().members.len()
+        };
+        let reading = stored(&store, "adult1");
+        let rename = |c: &mut Config| c.profiles.rename(&name("adult1"), &name("home"));
+        store.update(rename).unwrap();
+        record(&store, &reading, &mut [person("p1", None)]).unwrap();
+        assert_eq!(members("home"), 1);
+
+        let again = |c: &mut Config| {
+            assert!(c.profiles.remove(&name("home")) && c.profiles.add(name("home")));
+            Ok(())
+        };
+        store.update(again).unwrap();
+        assert!(record(&store, &reading, &mut [person("p2", None)]).is_err());
+        assert_eq!(members("home"), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_family_read_adds_people_and_keeps_their_labels() {
         let dir = std::env::temp_dir().join(format!("caremark-labels-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         std::fs::write(&path, r#"{"profiles":{"adult1":{}}}"#).unwrap();
-        let store = ConfigStore::new(BIN).with_override(Some(path.clone()));
-        let profile = ProfileName::parse("adult1").unwrap();
+        let store = ConfigStore::new(BIN)
+            .with_override(Some(path.clone()))
+            .with_lock_dir(&dir);
+        let profile = stored(&store, "adult1");
         let mut read = vec![person("p1", None), person("p2", None)];
         record(&store, &profile, &mut read).unwrap();
         // A label set after the read; the next read changes a role.
-        let mut config = store.load::<Config>().unwrap();
-        let mut members: Members = config.profiles.settings(&profile).unwrap();
-        members.members.get_mut("p1").unwrap().label = Some("alex".into());
-        config.profiles.set_settings(&profile, &members).unwrap();
-        store.save(&config).unwrap();
+        let label = |m: &mut Members| {
+            m.members.get_mut("p1").unwrap().label = Some("alex".into());
+            Ok(())
+        };
+        update(&store, &profile, label).unwrap();
         let mut again = vec![person("p1", Some("subscriber"))];
         record(&store, &profile, &mut again).unwrap();
         assert_eq!(again[0].label.as_deref(), Some("alex"));
-        let kept: Members = store.load::<Config>().unwrap().profiles.settings(&profile).unwrap();
+        let kept: Members = store
+            .load::<Config>()
+            .unwrap()
+            .profiles
+            .settings(profile.name())
+            .unwrap();
         assert_eq!(kept.members["p1"].label.as_deref(), Some("alex"));
         assert_eq!(kept.members["p1"].member_role.as_deref(), Some("subscriber"));
         // Nobody is removed by a read that lists fewer people.
@@ -294,8 +363,10 @@ mod tests {
             r#"{"profiles":{"adult1":{"later":1,"members":{"p1":{"label":"alex","also_later":true}}}}}"#,
         )
         .unwrap();
-        let store = ConfigStore::new(BIN).with_override(Some(path.clone()));
-        let profile = ProfileName::parse("adult1").unwrap();
+        let store = ConfigStore::new(BIN)
+            .with_override(Some(path.clone()))
+            .with_lock_dir(&dir);
+        let profile = stored(&store, "adult1");
         let mut read = vec![person("p1", Some("subscriber"))];
         record(&store, &profile, &mut read).unwrap();
         let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
