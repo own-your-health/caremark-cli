@@ -18,9 +18,10 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
 - Reads the site's public client keys from `/memberportal/env.js`, the
   same for every visitor, at run time, and sends them only to the site.
   They are never stored or printed.
-- A cookie the site changes is written back to the profile's session once
-  the command has succeeded, unless a newer sign-in replaced the stored
-  session meanwhile or the profile was removed. A failed write-back is a warning on stderr, not an
+- A cookie the site changes is written back to the profile's session after
+  every command except one the site refused the session to (exit 3), unless a
+  newer sign-in replaced the stored session meanwhile or the profile was
+  removed. A failed write-back is a warning on stderr, not an
   error.
 - Stores one credential per profile, its member-site session: the
   `Cookie` header, the browser's user agent and the capture time, as the

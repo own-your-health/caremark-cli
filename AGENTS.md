@@ -117,7 +117,8 @@ test that runs a credential-reading command sets
 holds nothing, with a temp `XDG_CONFIG_HOME` and `HOME`: under that variable the vault
 is `$XDG_CONFIG_HOME/caremark/vault`, never the owner's, and caremark leaves
 the kept browser profiles alone. No binary test stores a session, so none
-writes or reads a key (the vault reads its key only when an entry exists).
+writes or reads a key (the vault reads its key only when an entry exists, and for `auth login` also
+when an earlier sign-in left the key).
 Unit and in-process tests use `Vault::new(MemoryKeys::new(), dir)`.
 
 - `tests/profile_required.rs`: the command table, with pk-med-records' tests of

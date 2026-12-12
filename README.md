@@ -200,8 +200,9 @@ profile, `auth login` refuses before Chrome opens unless `--overwrite`.
 The session never goes on a command line or into a log, and on disk only
 encrypted. One keychain item for every profile means a new build of
 caremark asks the keychain once, and a run with nothing stored reads no
-item at all (cli-common DESIGN.md §2.5). `auth login` reads the key before the
-window opens, so a keychain that refuses stops it before you sign in.
+item, except `auth login`, which reads the key when an earlier sign-in left one
+(cli-common DESIGN.md §2.5). It does so before the window opens, so a keychain
+that refuses stops it before you sign in.
 
 The vault is one per Mac or Linux account, whatever `--config` says. `auth
 reset` removes the sessions of every config. It is for a lost or damaged key:
@@ -227,6 +228,10 @@ browser profiles and labels. Scripts change where they relied on one of these:
 - `profiles add` of a configured profile is exit 2 (it was 0), and `profiles
   remove` of one that is not is exit 2 (it was 4). A setup step that may run
   twice checks `profiles list --json` first.
+- A keychain that refuses the read, or whose dialog nobody answers, is exit 3
+  (it was 1), and one out of reach is exit 5 (it was 1). What is stored is kept:
+  check `error.reason` for `key_not_read` before taking exit 3 for a lost
+  sign-in.
 
 Going back to an earlier build works until a profile is added or renamed.
 After that the earlier build refuses the config (exit 1, "was written by a

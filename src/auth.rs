@@ -328,11 +328,11 @@ fn cookie_header_from(raw: &Secret) -> Result<Secret, CliError> {
 
 // ---------------------------------------------------------------- status
 
-/// `auth status`: local facts only, no request. `required` is true, as in
-/// `info`: every record command signs in.
-pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result<(), CliError> {
-    let store = SessionStore::open()?;
-    let (stored, session) = match store.held(stored_profile)? {
+/// Whether the profile has an entry, and the session in it. A key that was not
+/// given or is lost is an error: neither says the profile is signed out. A
+/// damaged entry is there, with no session to read and a warning.
+fn held_by(store: &SessionStore, profile: &StoredProfile) -> Result<(bool, Option<Session>), CliError> {
+    Ok(match store.held(profile)? {
         Held::Nothing => (false, None),
         Held::Is(session) => (true, Some(session)),
         Held::Lost(e) if e.reason() == Some(KEY_UNUSABLE) => return Err(e),
@@ -340,7 +340,13 @@ pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result
             eprintln!("warning: {}", e.message());
             (true, None)
         }
-    };
+    })
+}
+
+/// `auth status`: local facts only, no request. `required` is true, as in
+/// `info`: every record command signs in.
+pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result<(), CliError> {
+    let (stored, session) = held_by(&SessionStore::open()?, stored_profile)?;
     let mut status = AuthStatus::new(true, session.is_some(), AuthMethod::BrowserSession);
     status.account = Some(stored_profile.name().to_string());
     status.credential_in_keychain = Some(stored);
@@ -875,6 +881,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `auth status` of an entry that does not read: it is there, and not signed
+    /// in. Another profile's is not touched by it.
+    #[test]
+    fn a_damaged_entry_is_stored_and_not_signed_in() {
+        let dir = temp_dir("damaged");
+        let keys = Arc::new(MemoryKeys::new());
+        let open = || SessionStore::with_vault(Vault::new(keys.clone(), dir.join("vault")));
+        for name in ["adult1", "adult2"] {
+            open().put(&stored(name), &dummy_session()).unwrap();
+        }
+        let vault = Vault::new(keys.clone(), dir.join("vault"));
+        vault.put("adult1/session", &Secret::new("not-a-session")).unwrap();
+        let of = |name: &str| held_by(&open(), &stored(name)).unwrap();
+        assert!(matches!(of("adult1"), (true, None)));
+        assert!(matches!(of("adult2"), (true, Some(_))));
+        assert!(matches!(of("adult3"), (false, None)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A keychain that does not give the key has lost nothing: a new sign-in
     /// and the removal of a leftover stop before the browser or stdin is
     /// touched, with every file as it was, also for a profile with no session
@@ -957,7 +982,7 @@ mod tests {
             let stopped = [
                 sign_in(&held).unwrap_err(),
                 sign_in(&new).unwrap_err(),
-                open().held(&held).err().unwrap(),
+                held_by(&open(), &held).err().unwrap(),
                 remove_leftover_from(&open(), &left, touched).unwrap_err(),
             ];
             for e in stopped {
@@ -983,7 +1008,8 @@ mod tests {
             assert_eq!((e.exit_code(), files()), (1, before.clone()));
             assert!(e.remedy().unwrap().starts_with("caremark auth reset"), "{e}");
         }
-        assert!(matches!(open().held(&held).unwrap(), Held::Lost(_)));
+        let e = held_by(&open(), &held).err().unwrap();
+        assert!(e.remedy().unwrap().starts_with("caremark auth reset"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

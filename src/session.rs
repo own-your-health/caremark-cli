@@ -11,7 +11,8 @@
 //! under `~/.config/caremark/vault/`, all under one key, the keychain item
 //! `vault-key` in `piekstra.caremark`. A new build of caremark asks the keychain once,
 //! however many profiles are signed in, and a run with nothing stored reads
-//! no keychain item at all.
+//! no keychain item, except `auth login`, which reads the key when an earlier
+//! sign-in left one.
 //!
 //! [`KEYCHAIN_SERVICE_ENV`] names another keychain service for the key, for
 //! the tests and the smoke run, and moves the vault under
