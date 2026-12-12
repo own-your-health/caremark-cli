@@ -542,8 +542,11 @@ fn run_logout(
     let gone = lock
         .forget_settling(delete_session, || Ok(()))
         .map_err(|e| match e.remedy() {
-            None => e.with_remedy(format!("the browser profile was left in place; {again}")),
-            Some(_) => e,
+            None => e
+                .with_note("the browser profile was left in place")
+                .with_remedy(again.clone()),
+            // That remedy is for the cause: what is left to do goes before it.
+            Some(_) => e.with_note(format_args!("the browser profile was left in place; {again}")),
         })?;
     let session_removed = gone.found || gone.again.unwrap_or(false);
     let browser = forget_profile.map(|forget| forget()).transpose();
@@ -1066,10 +1069,17 @@ mod tests {
         assert!(e.message().contains("still on this machine"), "{e}");
         assert!(e.remedy().unwrap().contains(&again), "{e}");
 
-        let stays = || Err(CliError::Other("deleting the entry: no".into()));
-        let e = run_logout(&lock, stays, Some(browser), &adult1()).unwrap_err();
-        assert!(!forgotten.get());
-        let remedy = e.remedy().unwrap();
-        assert!(remedy.contains("left in place") && remedy.contains(&again), "{remedy}");
+        // A cause with a remedy of its own keeps it, and what is left is said too.
+        for own in [None, Some("unlock the keychain")] {
+            let stays = || {
+                let e = CliError::Other("deleting the entry: no".into());
+                Err(own.into_iter().fold(e, |e, own| e.with_remedy(own)))
+            };
+            let e = run_logout(&lock, stays, Some(browser), &adult1()).unwrap_err();
+            assert!(!forgotten.get());
+            assert!(e.message().contains("the browser profile was left in place"), "{e}");
+            assert!(e.to_string().contains(&again), "{e}");
+            assert!(own.is_none_or(|own| e.remedy() == Some(own)), "{e}");
+        }
     }
 }

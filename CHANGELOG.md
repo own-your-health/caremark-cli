@@ -22,11 +22,10 @@ v0.1.0 will be the first release. Breaking against `main` before it:
   `name`), not `profile-add/v1` and `profile-remove/v1`. Adding a configured
   profile is exit 2 (was 0 with `added: false`), and removing one that is not
   is exit 2 (was 4).
-- A keychain that refuses the read, or whose dialog nobody answers,
-  is exit 3 (was 1), and one out of reach is exit 5 (was 1). A denied dialog
-  stays exit 1. `error.reason` is `key_not_read`, or `keychain_unreachable` for
-  the last. What is stored is kept, so a script checks for `key_not_read` before
-  it takes exit 3 for a lost sign-in.
+- A keychain that is out of reach is exit 5 (was 1),
+  `error.reason` `keychain_unreachable`: the process outlived its login session,
+  or runs with another HOME. A vault key that was not given is exit 1 as before,
+  now with `error.reason` `key_not_read`.
 
 Also:
 

@@ -153,11 +153,11 @@ Every command takes `--json` and prints one schema-tagged document.
 | Exit code | When |
 | --- | --- |
 | 0 | ok |
-| 1 | other errors. From the keychain: the vault's key is lost (`caremark auth reset`), the stored session does not read (`caremark auth logout`), or its dialog was denied (`error.reason` is `key_not_read`, and nothing is lost: run the command again) |
+| 1 | other errors. From the keychain: the vault's key is lost (`caremark auth reset`), the stored session does not read (`caremark auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
 | 2 | usage |
-| 3 | the sign-in was not finished, or the site refused the session: sign in again. Or the keychain refused the read, or nobody answered its dialog (`error.reason` is `key_not_read`): the session is kept, so run the same command again and allow it |
+| 3 | the sign-in was not finished, or the site refused the session: sign in again. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
 | 4 | not found |
-| 5 | the member site's answer could not decide; the keychain is out of reach; or another caremark held the session lock for too long. After that last one `auth logout` has deleted the session: run it again to finish |
+| 5 | the member site's answer could not decide; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another caremark held the session lock for too long. After that last one `auth logout` has deleted the session: run it again to finish |
 | 6 | a destructive command (`auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
 
 An export's stream that ended incomplete exits 3 or 5, as its trailer's error.
@@ -218,6 +218,10 @@ added again, or a config made anew, starts signed out.
 this config has, and `--remove <STORAGE_NAME>` deletes one after asking.
 Another `--config` of yours may still use a listed one.
 
+`medrec refresh` finds a source's login by the profile's name. After a rename,
+bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
+--provider-profile <NEW NAME>`.
+
 ### Upgrading
 
 Nothing to do for sign-ins: the profiles you have keep their names, sessions,
@@ -228,10 +232,10 @@ browser profiles and labels. Scripts change where they relied on one of these:
 - `profiles add` of a configured profile is exit 2 (it was 0), and `profiles
   remove` of one that is not is exit 2 (it was 4). A setup step that may run
   twice checks `profiles list --json` first.
-- A keychain that refuses the read, or whose dialog nobody answers, is exit 3
-  (it was 1), and one out of reach is exit 5 (it was 1). What is stored is kept:
-  check `error.reason` for `key_not_read` before taking exit 3 for a lost
-  sign-in.
+- A keychain that is out of reach (the process outlived its login session, or
+  runs with another HOME) is exit 5 (it was 1), with `error.reason`
+  `keychain_unreachable`. A vault key that was not given is exit 1 as before,
+  now with `error.reason` `key_not_read`.
 
 Going back to an earlier build works until a profile is added or renamed.
 After that the earlier build refuses the config (exit 1, "was written by a

@@ -47,13 +47,14 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   in the config has, and `--remove` deletes it after asking. `auth reset`
   removes every session and the vault key, for every `--config`, since all of
   them share the vault.
-- A keychain dialog that is denied or not answered stops `auth login` before
+- A keychain dialog that is denied stops `auth login` before
   the window opens, and `profiles leftovers` and its `--remove`, with nothing
   changed.
+  While it is open, the command waits.
 - No removal is told to caremark.com. A removed session ends there by itself;
   the site's own pages sign out after about 15 minutes without activity.
 - The config file (`caremark config path`, owner-only, `0600`) holds the
-  profile names and, per profile, every person the family read has
+  profile names and their storage names and, per profile, every person the family read has
   listed: their `Patient.id`, member role, whether they are the member
   who signs in, and the household's label once `patients label` set one.
   It holds no name the site gives. A `Patient.id` is a digest of short
